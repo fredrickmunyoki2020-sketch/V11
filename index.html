@@ -1,0 +1,151 @@
+index.html
+html
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>DollarPrinter v11.3.3</title>
+<script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+ .gradient { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); }
+ .card { backdrop-filter: blur(10px); background: rgba(255,255,255,0.1); }
+</style>
+</head>
+<body class="bg-gray-900 text-white min-h-screen">
+
+<div id="auth" class="flex items-center justify-center h-screen gradient">
+  <div class="card p-8 rounded-2xl w-96">
+    <h1 class="text-3xl font-bold text-center mb-6">💵 DollarPrinter</h1>
+    <input id="email" type="email" placeholder="Email" class="w-full p-3 mb-3 rounded bg-gray-800">
+    <input id="password" type="password" placeholder="Password" class="w-full p-3 mb-4 rounded bg-gray-800">
+    <button onclick="login()" class="w-full bg-purple-600 p-3 rounded font-bold mb-2">Login</button>
+    <button onclick="register()" class="w-full bg-gray-700 p-3 rounded">Register</button>
+  </div>
+</div>
+
+<div id="app" class="hidden p-4 md:p-8">
+  <nav class="flex justify-between items-center mb-6">
+    <h1 class="text-2xl font-bold">DollarPrinter Dashboard</h1>
+    <button onclick="logout()" class="bg-red-600 px-4 py-2 rounded">Logout</button>
+  </nav>
+
+  <!-- STATS -->
+  <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
+    <div class="card p-4 rounded-xl"><p>Total Bots</p><h2 id="totalBots" class="text-3xl font-bold">0</h2></div>
+    <div class="card p-4 rounded-xl"><p>Active Bots</p><h2 id="activeBots" class="text-3xl font-bold">0</h2></div>
+    <div class="card p-4 rounded-xl"><p>Total P&L</p><h2 id="totalProfit" class="text-3xl font-bold">$0</h2></div>
+    <div class="card p-4 rounded-xl"><p>Paper Balance</p><h2 id="totalPaper" class="text-3xl font-bold">$1000</h2></div>
+  </div>
+
+  <div class="grid md:grid-cols-2 gap-6">
+    <!-- DEPLOY BOT -->
+    <div class="card p-6 rounded-xl">
+      <h2 class="text-xl font-bold mb-4">Deploy New Bot</h2>
+      <input id="botName" placeholder="Bot Name" class="w-full p-2 mb-2 rounded bg-gray-800">
+      <select id="strategy" class="w-full p-2 mb-2 rounded bg-gray-800">
+        <option value="dca">DCA + Trailing SL</option>
+        <option value="grid">Grid Trading</option>
+        <option value="rsi">RSI Bot</option>
+      </select>
+      <input id="pair" placeholder="Pair: BTC/USDT" value="BTC/USDT" class="w-full p-2 mb-2 rounded bg-gray-800">
+      <input id="amount" type="number" placeholder="Order Amount" value="10" class="w-full p-2 mb-2 rounded bg-gray-800">
+      <input id="sl" type="number" placeholder="Stop Loss %" value="2" class="w-full p-2 mb-2 rounded bg-gray-800">
+      <input id="tp" type="number" placeholder="Take Profit %" value="5" class="w-full p-2 mb-2 rounded bg-gray-800">
+      <input id="tsl" type="number" placeholder="Trailing SL %" value="1" class="w-full p-2 mb-2 rounded bg-gray-800">
+      <label><input id="paper" type="checkbox" checked> Paper Trading</label>
+      <button onclick="deployBot()" class="w-full bg-green-600 p-3 rounded mt-4 font-bold">Deploy Bot</button>
+      <p id="botMsg" class="mt-2 text-sm"></p>
+    </div>
+
+    <!-- SETTINGS + MPESA -->
+    <div class="card p-6 rounded-xl">
+      <h2 class="text-xl font-bold mb-4">Settings & Upgrade</h2>
+      <input id="binanceKey" placeholder="Binance API Key" class="w-full p-2 mb-2 rounded bg-gray-800">
+      <input id="binanceSecret" placeholder="Binance Secret" class="w-full p-2 mb-2 rounded bg-gray-800">
+      <input id="telegramId" placeholder="Telegram Chat ID" class="w-full p-2 mb-2 rounded bg-gray-800">
+      <button onclick="saveSettings()" class="w-full bg-blue-600 p-3 rounded mb-4">Save Settings</button>
+
+      <hr class="border-gray-700 my-4">
+      <h3 class="font-bold">Upgrade to Pro - 500 KES</h3>
+      <input id="mpesaPhone" placeholder="2547xxxxxxxx" class="w-full p-2 mb-2 rounded bg-gray-800">
+      <button onclick="payMpesa()" class="w-full bg-yellow-600 p-3 rounded font-bold">Pay with M-PESA</button>
+    </div>
+  </div>
+
+  <!-- BOT LIST -->
+  <div class="card p-6 rounded-xl mt-6">
+    <h2 class="text-xl font-bold mb-4">Your Bots</h2>
+    <div id="botList"></div>
+  </div>
+</div>
+
+<script>
+let token = localStorage.getItem('token');
+let socket = io();
+
+if(token){ document.getElementById('auth').classList.add('hidden'); document.getElementById('app').classList.remove('hidden'); loadData(); }
+
+async function api(url, method='GET', body=null){
+  const res = await fetch(url, { method, headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` }, body: body?JSON.stringify(body):null });
+  return res.json();
+}
+
+async function register(){
+  const res = await api('/api/auth/register','POST',{email:email.value,password:password.value});
+  if(res.token){ token=res.token; localStorage.setItem('token',token); location.reload(); }
+}
+
+async function login(){
+  const res = await api('/api/auth/login','POST',{email:email.value,password:password.value});
+  if(res.token){ token=res.token; localStorage.setItem('token',token); location.reload(); }
+}
+
+function logout(){ localStorage.removeItem('token'); location.reload(); }
+
+async function loadData(){
+  const data = await api('/api/dashboard/global');
+  totalBots.innerText = data.totalBots;
+  activeBots.innerText = data.activeBots;
+  totalProfit.innerText = '$'+data.totalProfit;
+  totalPaper.innerText = '$'+data.totalPaperBalance;
+
+  const bots = await api('/api/bots');
+  botList.innerHTML = bots.map(b=>`<div class="bg-gray-800 p-3 rounded mb-2">${b.name} - ${b.strategy} - ${b.paperTrading?'PAPER':'LIVE'} - P&L: ${b.profit}%</div>`).join('');
+
+  const user = await api('/api/user/me');
+  binanceKey.value = user.binanceKey||'';
+  binanceSecret.value = user.binanceSecret||'';
+  telegramId.value = user.telegramId||'';
+  mpesaPhone.value = user.mpesaPhone||'';
+  if(user.subscription==='pro') botMsg.innerText = 'Pro Plan Active';
+}
+
+async function deployBot(){
+  const body = {
+    name: botName.value, strategy: strategy.value, pair: pair.value,
+    amount: +amount.value, stopLoss: +sl.value, takeProfit: +tp.value, trailingSL: +tsl.value, paperTrading: paper.checked
+  }
+  const res = await api('/api/bots/deploy','POST',body);
+  botMsg.innerText = res.msg || res.msg;
+  loadData();
+}
+
+async function saveSettings(){
+  await api('/api/user/settings','POST',{binanceKey:binanceKey.value,binanceSecret:binanceSecret.value,telegramId:telegramId.value});
+  alert('Settings Saved');
+}
+
+async function payMpesa(){
+  const res = await api('/api/mpesa/stkpush','POST',{phone:mpesaPhone.value,amount:500});
+  alert(res.success?'Check your phone for M-PESA prompt':'Payment failed');
+}
+
+socket.on('connect',()=>{ if(token) socket.emit('join', JSON.parse(atob(token.split('.')[1])).id) });
+socket.on('botUpdate',()=>{ loadData() });
+</script>
+</body>
+</html>
+
+

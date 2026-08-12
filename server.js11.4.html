@@ -1,0 +1,347 @@
+server.js - DollarPrinter
+js
+import 'dotenv/config';
+js
+import { Buffer } from 'buffer';
+
+const decode = (key) => {
+  if(!process.env[key]) return '';
+  return Buffer.from(process.env[key], 'base64').toString('utf-8');
+};
+
+// DECODE ALL SECRETS
+process.env.MONGO_URI = decode('MONGO_URI_B64');
+process.env.JWT_SECRET = decode('JWT_SECRET_B64');
+process.env.RESEND_API_KEY = decode('RESEND_API_KEY_B64');
+process.env.TELEGRAM_BOT_TOKEN = decode('TELEGRAM_BOT_TOKEN_B64');
+process.env.DARAJA_CONSUMER_KEY = decode('DARAJA_CONSUMER_KEY_B64');
+process.env.DARAJA_CONSUMER_SECRET = decode('DARAJA_CONSUMER_SECRET_B64');
+process.env.DARAJA_PASSKEY = decode('DARAJA_PASSKEY_B64');
+import express from 'express';
+import mongoose from 'mongoose';
+import jwt from 'jsonwebtoken';
+import bcrypt from 'bcrypt';
+import ccxt from 'ccxt';
+import cors from 'cors';
+import cron from 'node-cron';
+import { Server } from 'socket.io';
+import http from 'http';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import axios from 'axios';
+import { Resend } from 'resend';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server, { cors: { origin: '*' } });
+const resend = new Resend(process.env.RESEND_API_KEY);
+
+app.use(cors());
+app.use(express.json());
+app.use(express.static(__dirname));
+
+// DB
+mongoose.connect(process.env.MONGO_URI)
+.then(() => console.log('MongoDB Connected'))
+.catch(err => console.log('Mongo Error:', err));
+
+// ========== MODELS ==========
+const User = mongoose.model('User', new mongoose.Schema({
+  email: String, password: String, role: { type: String, default: 'user' },
+  binanceKey: String, binanceSecret: String, telegramId: String,
+  subscription: { type: String, default: 'free' }, // free | pro
+  mpesaPhone: String,
+  createdAt: { type: Date, default: Date.now }
+}));
+
+const Bot = mongoose.model('Bot', new mongoose.Schema({
+  botId: String, name: { type: String, default: 'Bot' }, userId: String, strategy: String, pair: String,
+  amount: Number, stopLoss: Number, takeProfit: Number, trailingSL: { type: Number, default: 0 },
+  highestPrice: { type: Number, default: 0 }, paperTrading: { type: Boolean, default: true },
+  paperBalance: { type: Number, default: 1000 }, status: { type: String, default: 'active' },
+  profit: { type: Number, default: 0 }, lastPrice: Number, avgEntryPrice: { type: Number, default: 0 },
+  createdAt: { type: Date, default: Date.now }
+}));
+
+const Trade = mongoose.model('Trade', new mongoose.Schema({
+  botId: String, userId: String, side: String, price: Number, amount: Number, reason: String,
+  time: { type: Date, default: Date.now }
+}));
+
+const Payment = mongoose.model('Payment', new mongoose.Schema({
+  userId: String, phone: String, amount: Number, receipt: String, status: String, time: { type: Date, default: Date.now }
+}));
+
+// ========== MIDDLEWARE ==========
+const auth = async (req, res, next) => {
+  const token = req.headers.authorization?.split(' ')[1];
+  if (!token) return res.status(401).json({ msg: 'No token' });
+  try { req.user = jwt.verify(token, process.env.JWT_SECRET); next(); }
+  catch { res.status(401).json({ msg: 'Invalid token' }); }
+};
+
+const admin = async (req, res, next) => {
+  const user = await User.findById(req.user.id);
+  if(user.role!== 'admin') return res.status(403).json({msg: 'Admin only'});
+  next();
+}
+
+async function sendTelegram(userId, text) {
+  const user = await User.findById(userId);
+  if (!user?.telegramId) return;
+  await axios.post(`https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+    chat_id: user.telegramId, text, parse_mode: 'HTML'
+  }).catch(e => console.log('TG error', e.message));
+}
+
+async function sendWelcomeEmail(email) {
+  await resend.emails.send({
+    from: 'DollarPrinter <onboarding@resend.dev>',
+    to: [email], subject: 'Welcome to DollarPrinter',
+    html: '<h1>Your trading bot is ready</h1><p>Start in PAPER mode first. Go to Settings to add API keys.</p>'
+  }).catch(e => console.log('Email error', e.message));
+}
+
+// ========== DARAJA MPESA ==========
+async function getDarajaToken() {
+  const auth = Buffer.from(`${process.env.DARAJA_CONSUMER_KEY}:${process.env.DARAJA_CONSUMER_SECRET}`).toString('base64');
+  const url = process.env.DARAJA_ENV === 'production'
+ ? 'https://api.safaricom.co.ke/oauth/v1/generate?grant_type=client_credentials'
+    : 'https://sandbox.safaricom.co.ke/oauth/v1/generate?grant_type=client_credentials';
+  const { data } = await axios.get(url, { headers: { Authorization: `Basic ${auth}` } });
+  return data.access_token;
+}
+
+// ========== AUTH ROUTES ==========
+app.post('/api/auth/register', async (req, res) => {
+  const { email, password } = req.body;
+  if(await User.findOne({email})) return res.status(400).json({msg: 'Email exists'});
+  const hash = await bcrypt.hash(password, 10);
+  const user = await User.create({ email, password: hash });
+  const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET);
+  await sendWelcomeEmail(email);
+  res.json({ token });
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  const { email, password } = req.body;
+  const user = await User.findOne({ email });
+  if (!user ||!await bcrypt.compare(password, user.password)) return res.status(400).json({ msg: 'Invalid' });
+  const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET);
+  res.json({ token });
+});
+
+app.get('/api/user/me', auth, async (req, res) => {
+  const user = await User.findById(req.user.id).select('-password');
+  res.json(user);
+});
+
+// ========== SETTINGS ==========
+app.post('/api/user/settings', auth, async (req, res) => {
+  const { binanceKey, binanceSecret, telegramId } = req.body;
+  await User.findByIdAndUpdate(req.user.id, { binanceKey, binanceSecret, telegramId });
+  res.json({ msg: 'Settings Saved' });
+});
+
+// ========== DARAJA ROUTES ==========
+app.post('/api/mpesa/stkpush', auth, async (req, res) => {
+  const { phone, amount } = req.body;
+  try {
+    const token = await getDarajaToken();
+    const timestamp = new Date().toISOString().replace(/[^0-9]/g, '').slice(0, -3);
+    const password = Buffer.from(`${process.env.DARAJA_SHORTCODE}${process.env.DARAJA_PASSKEY}${timestamp}`).toString('base64');
+    const url = process.env.DARAJA_ENV === 'production'
+   ? 'https://api.safaricom.co.ke/mpesa/stkpush/v1/processrequest'
+      : 'https://sandbox.safaricom.co.ke/mpesa/stkpush/v1/processrequest';
+
+    const { data } = await axios.post(url, {
+      BusinessShortCode: process.env.DARAJA_SHORTCODE, Password: password, Timestamp: timestamp,
+      TransactionType: "CustomerPayBillOnline", Amount: amount, PartyA: phone, PartyB: process.env.DARAJA_SHORTCODE,
+      PhoneNumber: phone, CallBackURL: process.env.DARAJA_CALLBACK_URL,
+      AccountReference: "DollarPrinter", TransactionDesc: "Pro Subscription"
+    }, { headers: { Authorization: `Bearer ${token}` } });
+
+    await User.findByIdAndUpdate(req.user.id, { mpesaPhone: phone });
+    res.json({ success: true, data });
+  } catch (e) {
+    res.status(500).json({ success: false, msg: e.response?.data || e.message });
+  }
+});
+
+app.post('/api/mpesa/callback', express.json(), async (req, res) => {
+  console.log("MPESA CALLBACK:", JSON.stringify(req.body));
+  const callback = req.body.Body.stkCallback;
+  if (callback.ResultCode === 0) {
+    const items = callback.CallbackMetadata.Item;
+    const amount = items.find(i => i.Name === 'Amount').Value;
+    const phone = items.find(i => i.Name === 'PhoneNumber').Value;
+    const receipt = items.find(i => i.Name === 'MpesaReceiptNumber').Value;
+    const user = await User.findOneAndUpdate({ mpesaPhone: phone }, { subscription: 'pro' }, {new: true});
+    await Payment.create({userId: user._id, phone, amount, receipt, status: 'Success'});
+    await sendTelegram(user._id, `✅ Payment Received! ${amount} KES. Your DollarPrinter Pro is now active.`);
+  } else {
+    await Payment.create({phone: callback.MpesaReceiptNumber || 'N/A', amount: 0, receipt: 'FAILED', status: 'Failed'});
+  }
+  res.json({ ResultCode: 0, ResultDesc: "Accepted" });
+});
+
+// ========== EXCHANGE + STRATEGY ==========
+async function getUserExchange(userId) {
+  const user = await User.findById(userId);
+  if (!user.binanceKey) throw new Error('No API keys');
+  return new ccxt.binance({
+    apiKey: user.binanceKey, secret: user.binanceSecret,
+    options: { 'defaultType': 'spot' },
+    urls: { 'api': 'https://testnet.binance.vision/api' } // CHANGE TO BINANCE.COM FOR LIVE
+  });
+}
+
+function calcRSI(closes, period = 14) {
+  let gains = 0, losses = 0;
+  for (let i = 1; i <= period; i++) {
+    const diff = closes[i] - closes[i - 1];
+    if (diff > 0) gains += diff; else losses -= diff;
+  }
+  const rs = gains / (losses || 1);
+  return 100 - (100 / (1 + rs));
+}
+
+async function getStrategySignal(exchange, bot, price, ohlcv) {
+  const closes = ohlcv.map(c => c[4]);
+  if (bot.strategy === 'grid') {
+    const prevClose = closes[closes.length - 2];
+    if (price < prevClose * 0.995) return { action: 'buy', reason: 'GRID_DIP' };
+    if (price > prevClose * 1.005) return { action: 'sell', reason: 'GRID_RIP' };
+  }
+  if (bot.strategy === 'rsi') {
+    const rsi = calcRSI(closes, 14);
+    if (rsi < 30) return { action: 'buy', reason: 'RSI_OVERSOLD' };
+    if (rsi > 70) return { action: 'sell', reason: 'RSI_OVERBOUGHT' };
+  }
+  if (bot.strategy === 'dca') {
+    const buyCount = await Trade.countDocuments({ botId: bot.botId, side: 'buy' });
+    if (bot.avgEntryPrice === 0 && buyCount === 0) return { action: 'buy', reason: 'DCA_BUY_1' };
+    const drops = Math.floor((bot.avgEntryPrice - price) / bot.avgEntryPrice * 100 / 2);
+    if (buyCount < 5 && drops > buyCount) return { action: 'buy', reason: `DCA_BUY_${buyCount+1}` };
+    if (bot.avgEntryPrice > 0 && price > bot.avgEntryPrice * (1 + bot.takeProfit/100)) return { action: 'sell', reason: 'DCA_TP' };
+  }
+  return { action: 'hold', reason: '' };
+}
+
+// ========== BOTS ==========
+app.post('/api/bots/deploy', auth, async (req, res) => {
+  const user = await User.findById(req.user.id);
+  const userBots = await Bot.countDocuments({ userId: req.user.id });
+
+  if(user.subscription!== 'pro' && userBots >= 1) {
+    return res.status(403).json({ msg: 'Free plan limit: 1 bot. Upgrade to Pro for unlimited.' });
+  }
+
+  const { name = 'Sniper', strategy = 'dca', pair, amount, stopLoss, takeProfit, trailingSL, paperTrading = true } = req.body;
+  const userExchange = await getUserExchange(req.user.id);
+  const ticker = await userExchange.fetchTicker(pair);
+  const bot = await Bot.create({
+    botId: `bot_${Date.now()}`, name, userId: req.user.id, strategy, pair, amount, stopLoss, takeProfit, trailingSL, paperTrading,
+    status: 'active', profit: 0, lastPrice: ticker.last, avgEntryPrice: 0
+  });
+  res.json({ msg: `${name} Bot deployed`, bot });
+});
+
+app.get('/api/bots', auth, async (req, res) => {
+  const bots = await Bot.find({ userId: req.user.id }).sort({createdAt: -1});
+  res.json(bots);
+});
+
+// ========== DASHBOARD ==========
+app.get('/api/dashboard/global', auth, async (req, res) => {
+  const bots = await Bot.find({ userId: req.user.id });
+  const trades = await Trade.find({ userId: req.user.id }).sort({ time: 1 }).limit(500);
+  let totalPaperBalance = 0; let totalProfit = 0; let activeBots = 0;
+  bots.forEach(b => {
+    if(b.status === 'active') activeBots++;
+    totalProfit += b.profit || 0;
+    if(b.paperTrading) totalPaperBalance += b.paperBalance;
+  });
+  let balance = 1000;
+  const equityCurve = [{ time: Date.now() - 86400000*7, equity: 1000 }];
+  trades.forEach(t => {
+    if(t.side === 'buy') balance -= t.price * t.amount;
+    if(t.side === 'sell') balance += t.price * t.amount;
+    equityCurve.push({ time: t.time, equity: balance });
+  });
+  res.json({ totalBots: bots.length, activeBots, totalProfit: totalProfit.toFixed(2), totalPaperBalance: totalPaperBalance.toFixed(2), equityCurve });
+});
+
+// ========== ADMIN ==========
+app.get('/api/admin/users', auth, admin, async (req, res) => {
+  const users = await User.find().select('-password');
+  res.json(users);
+});
+app.get('/api/admin/payments', auth, admin, async (req, res) => {
+  const payments = await Payment.find().sort({time: -1});
+  res.json(payments);
+});
+
+// ========== CRON TRADING ENGINE - Every 30s ==========
+cron.schedule('*/30 * * * *', async () => {
+  const bots = await Bot.find({ status: 'active' }).limit(100);
+  for (const bot of bots) {
+    try {
+      const exchange = await getUserExchange(bot.userId);
+      const ticker = await exchange.fetchTicker(bot.pair);
+      const price = ticker.last;
+      const ohlcv = await exchange.fetchOHLCV(bot.pair, '5m', undefined, 50);
+      bot.lastPrice = price;
+      let shouldTrade = false; let side = ''; let reason = '';
+
+      if (bot.avgEntryPrice > 0) {
+        const pnlPercent = ((price - bot.avgEntryPrice) / bot.avgEntryPrice) * 100;
+        bot.profit = parseFloat(pnlPercent.toFixed(2));
+        if (price > bot.highestPrice) bot.highestPrice = price;
+        if (bot.trailingSL > 0 && bot.highestPrice > bot.avgEntryPrice) {
+          const trailTriggerPrice = bot.highestPrice * (1 - bot.trailingSL / 100);
+          if (price <= trailTriggerPrice) { shouldTrade = true; side = 'sell'; reason = `TRAILING_SL`; }
+        } else if (pnlPercent <= -bot.stopLoss) { shouldTrade = true; side = 'sell'; reason = 'STOP_LOSS'; }
+        else if (bot.trailingSL === 0 && bot.takeProfit > 0 && pnlPercent >= bot.takeProfit) { shouldTrade = true; side = 'sell'; reason = 'TAKE_PROFIT'; }
+      }
+      if (!shouldTrade && bot.avgEntryPrice === 0) {
+        const signal = await getStrategySignal(exchange, bot, price, ohlcv);
+        if (signal.action === 'buy') { shouldTrade = true; side = 'buy'; reason = signal.reason; }
+      }
+      if (!shouldTrade && bot.strategy === 'grid' && bot.avgEntryPrice > 0) {
+        const signal = await getStrategySignal(exchange, bot, price, ohlcv);
+        if (signal.action === 'sell') { shouldTrade = true; side = 'sell'; reason = signal.reason; }
+      }
+      if (shouldTrade) {
+        const orderAmount = bot.amount;
+        if (!bot.paperTrading) await exchange.createMarketOrder(bot.pair, side, orderAmount);
+        await Trade.create({ botId: bot.botId, userId: bot.userId, side, price, amount: orderAmount, reason });
+        if (bot.paperTrading) {
+          if (side === 'buy') bot.paperBalance -= price * orderAmount;
+          if (side === 'sell') bot.paperBalance += price * orderAmount;
+        }
+        if (side === 'buy') bot.avgEntryPrice = price;
+        if (side === 'sell') { bot.avgEntryPrice = 0; bot.highestPrice = 0; }
+        await sendTelegram(bot.userId, `🤖 ${bot.name} ${bot.paperTrading? '[PAPER]' : '[LIVE]'} \n${side.toUpperCase()} ${reason}\n${bot.pair} @ $${price}`);
+      }
+      await bot.save();
+      io.to(bot.userId).emit('botUpdate', { botId: bot.botId, name: bot.name, lastPrice: price, profit: bot.profit, paperBalance: bot.paperBalance });
+    } catch (e) { console.log('Bot error', bot.botId, e.message); }
+  }
+});
+
+// ========== SOCKET + SERVE FILES ==========
+io.on('connection', socket => {
+  socket.on('join', userId => socket.join(userId));
+});
+
+app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'landing.html')));
+app.get('/app', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
+app.get('/app/*', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
+
+server.listen(process.env.PORT || 10000, () => console.log('DollarPrinter FINAL Running'));
+
+
